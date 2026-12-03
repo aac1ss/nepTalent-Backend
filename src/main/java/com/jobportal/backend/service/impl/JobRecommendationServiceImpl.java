@@ -2,11 +2,15 @@ package com.jobportal.backend.service.impl;
 
 import com.jobportal.backend.dto.RecommendationScore;
 import com.jobportal.backend.dto.job.response.JobRecommendationResponse;
-import com.jobportal.backend.entity.*;
+import com.jobportal.backend.entity.CandidateProfile;
+import com.jobportal.backend.entity.Job;
 import com.jobportal.backend.exception.BadRequestException;
 import com.jobportal.backend.exception.NotFoundException;
-import com.jobportal.backend.repository.*;
-import com.jobportal.backend.service.*;
+import com.jobportal.backend.repository.CandidateProfileRepository;
+import com.jobportal.backend.repository.JobApplicationRepository;
+import com.jobportal.backend.repository.JobRepository;
+import com.jobportal.backend.service.JobRecommendationService;
+import com.jobportal.backend.service.SkillMatchService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Page;
@@ -16,6 +20,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.stream.Collectors;
@@ -29,21 +34,19 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
     private final JobRepository jobRepository;
     private final JobApplicationRepository jobApplicationRepository;
     private final SkillMatchService skillMatchService;
-    private final ExperienceMatchService experienceMatchService;
-    private final LocationMatchService locationMatchService;
-    private final JobTypeMatchService jobTypeMatchService;
 
-    // Weight configuration for recommendation algorithm
-    private static final double SKILL_WEIGHT = 0.25;      // 25%
-    private static final double EXPERIENCE_WEIGHT = 0.20; // 20%
-    private static final double LOCATION_WEIGHT = 0.15;   // 15%
-    private static final double JOB_TYPE_WEIGHT = 0.10;   // 10%
-    private static final double SALARY_WEIGHT = 0.10;     // 10%
-    private static final double TRENDING_WEIGHT = 0.05;   // 5%
-    private static final double RECENCY_WEIGHT = 0.10;    // 10%
-
-    // Trending job calculation window (days)
     private static final int TRENDING_WINDOW_DAYS = 7;
+
+    // Recommendation model weights/scores
+    private static final double BASE_SCORE = 10.0;
+
+    private static final double SKILLS_WEIGHT = 0.25;      // up to 25
+    private static final double EXPERIENCE_WEIGHT = 0.20;  // up to 20
+    private static final double LOCATION_WEIGHT = 0.15;    // up to 15
+    private static final double JOB_TYPE_WEIGHT = 0.10;    // up to 10
+    private static final double SALARY_WEIGHT = 0.10;      // up to 10
+    private static final double TRENDING_WEIGHT = 0.05;    // up to small contribution
+    private static final double RECENCY_WEIGHT = 0.10;     // up to small contribution
 
     @Override
     @Transactional(readOnly = true)
@@ -56,30 +59,26 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
         CandidateProfile candidate = candidateProfileRepository.findByUserId(candidateId)
                 .orElseThrow(() -> new NotFoundException("Candidate profile not found"));
 
-        // Validate candidate eligibility
         if (!isEligibleForRecommendations(candidateId)) {
             throw new BadRequestException("Complete your profile to get personalized recommendations");
         }
 
-        // Get active jobs with pagination
         Page<Job> activeJobs = jobRepository.findByIsActiveAndCompanyIsActiveAndCompanyIsVerified(
-                true, true, true, pageable);
+                true, true, true, pageable
+        );
 
-        // Calculate scores and create recommendations
         List<JobRecommendationResponse> recommendations = activeJobs.getContent().stream()
                 .filter(job -> !hasAppliedForJob(candidate.getId(), job.getId()))
                 .filter(Job::isApplicationOpen)
                 .filter(job -> filterByTypeAndLocation(job, jobType, location))
                 .map(job -> {
-                    RecommendationScore score = calculateRecommendationScore(candidate, job);
+                    RecommendationScore score = calculateRecommendationScoreInternal(candidate, job);
                     return createRecommendationResponse(job, candidate, score);
                 })
                 .filter(response -> response.getMatchScore() >= minScore)
                 .sorted((a, b) -> Double.compare(b.getRecommendationScore(), a.getRecommendationScore()))
-                .limit(Math.min(limit, 100)) // Safety limit
+                .limit(Math.min(limit, 100))
                 .collect(Collectors.toList());
-
-        log.info("Found {} recommendations for candidate {}", recommendations.size(), candidateId);
 
         return new PageImpl<>(recommendations, pageable, recommendations.size());
     }
@@ -89,8 +88,8 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
     public List<JobRecommendationResponse> getTrendingJobs(Long candidateId, int limit) {
         log.info("Getting trending jobs for candidate: {}", candidateId);
 
-        Optional<CandidateProfile> candidateOpt = candidateProfileRepository.findByUserId(candidateId);
-        CandidateProfile candidate = candidateOpt.orElse(null);
+        CandidateProfile candidate = candidateProfileRepository.findByUserId(candidateId)
+                .orElseThrow(() -> new NotFoundException("Candidate profile not found"));
 
         LocalDateTime startDate = LocalDateTime.now().minusDays(TRENDING_WINDOW_DAYS);
         List<Object[]> trendingData = jobRepository.findTrendingJobsData(startDate);
@@ -98,21 +97,21 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
         List<JobRecommendationResponse> trendingJobs = trendingData.stream()
                 .map(data -> {
                     Long jobId = (Long) data[0];
-                    Integer applicationCount = ((Number) data[1]).intValue();
 
                     return jobRepository.findById(jobId)
                             .filter(job -> job.isActive() && job.isApplicationOpen())
-                            .filter(job -> candidate == null || !hasAppliedForJob(candidate.getId(), job.getId()))
+                            .filter(job -> !hasAppliedForJob(candidate.getId(), job.getId()))
                             .map(job -> {
-                                if (candidate != null) {
-                                    RecommendationScore score = calculateRecommendationScore(candidate, job);
-                                    JobRecommendationResponse response = createRecommendationResponse(job, candidate, score);
-                                    response.setTrendingRank(applicationCount);
-                                    response.setRecommendationReasons(buildTrendingReasons(job, applicationCount, candidate));
-                                    return response;
-                                } else {
-                                    return createGenericTrendingResponse(job, applicationCount);
-                                }
+                                RecommendationScore score = calculateRecommendationScoreInternal(candidate, job);
+                                JobRecommendationResponse response = createRecommendationResponse(job, candidate, score);
+
+                                Integer applicationCount = ((Number) data[1]).intValue();
+                                response.setTrendingRank(applicationCount);
+                                response.setRecommendationReasons(Arrays.asList(
+                                        "Trending: " + applicationCount + " applications in last " + TRENDING_WINDOW_DAYS + " days",
+                                        "Popular in " + job.getCompany().getIndustry().getName() + " industry"
+                                ));
+                                return response;
                             })
                             .orElse(null);
                 })
@@ -121,25 +120,14 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
                 .limit(limit)
                 .collect(Collectors.toList());
 
-        // Only supplement with personalized jobs if candidate profile exists AND is eligible
-        if (trendingJobs.size() < limit && candidate != null && isEligibleForRecommendations(candidateId)) {
+        if (trendingJobs.size() < limit) {
             int remaining = limit - trendingJobs.size();
-
-            List<Long> existingJobIds = trendingJobs.stream()
-                    .map(JobRecommendationResponse::getId)
-                    .collect(Collectors.toList());
-
             List<JobRecommendationResponse> personalized = getPersonalizedRecommendations(
                     candidateId, remaining, 30, null, null, Pageable.ofSize(remaining)
-            ).getContent().stream()
-                    .filter(job -> !existingJobIds.contains(job.getId()))
-                    .limit(remaining)
-                    .collect(Collectors.toList());
-
+            ).getContent();
             trendingJobs.addAll(personalized);
         }
 
-        log.info("Found {} trending jobs for candidate {}", trendingJobs.size(), candidateId);
         return trendingJobs;
     }
 
@@ -151,7 +139,7 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
         Job job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new NotFoundException("Job not found"));
 
-        return calculateRecommendationScore(candidate, job);
+        return calculateRecommendationScoreInternal(candidate, job);
     }
 
     @Override
@@ -163,208 +151,342 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
                 .orElseThrow(() -> new NotFoundException("Job not found"));
 
         return generateRecommendationReasons(candidate, job);
+
     }
-
-    // =========== PRIVATE HELPER METHODS ===========
-    private JobRecommendationResponse createGenericTrendingResponse(Job job, Integer applicationCount) {
-        JobRecommendationResponse response = new JobRecommendationResponse();
-
-        response.setId(job.getId());
-        response.setTitle(job.getTitle());
-        response.setCompanyId(job.getCompany().getId());
-        response.setCompanyName(job.getCompany().getCompanyName());
-        response.setCompanyLogo(job.getCompany().getLogoUrl());
-        response.setLocation(job.getLocation());
-        response.setJobType(job.getJobType().name());
-        response.setIsRemote(job.isRemote());
-        response.setExperienceLevel(job.getExperienceLevel().name());
-        response.setCreatedAt(job.getCreatedAt());
-        response.setApplicationDeadline(job.getApplicationDeadline());
-        response.setIsApplicationOpen(job.isApplicationOpen());
-
-        response.setSalaryMin(job.getSalaryMin());
-        response.setSalaryMax(job.getSalaryMax());
-        response.setSalaryCurrency(job.getSalaryCurrency());
-
-        response.setTrendingRank(applicationCount);
-
-        // No candidate-specific recommendation scoring
-        response.setRecommendationScore(0.0);
-        response.setMatchScore(0);
-
-        Map<String, Double> scoreBreakdown = new LinkedHashMap<>();
-        scoreBreakdown.put("Skills", 0.0);
-        scoreBreakdown.put("Experience", 0.0);
-        scoreBreakdown.put("Location", 0.0);
-        scoreBreakdown.put("Job Type", 0.0);
-        scoreBreakdown.put("Salary", 0.0);
-        scoreBreakdown.put("Trending", calculateTrendingScore(job) * TRENDING_WEIGHT);
-        scoreBreakdown.put("Recency", calculateRecencyScore(job) * RECENCY_WEIGHT);
-        response.setScoreBreakdown(scoreBreakdown);
-
-        response.setRecommendationReasons(Arrays.asList(
-                "Trending: " + applicationCount + " applications in last " + TRENDING_WINDOW_DAYS + " days",
-                "Popular in " + job.getCompany().getIndustry().getName() + " industry"
-        ));
-
-        return response;
-    }
-
-    private List<String> buildTrendingReasons(Job job, Integer applicationCount, CandidateProfile candidate) {
-        List<String> reasons = new ArrayList<>();
-        reasons.add("Trending: " + applicationCount + " applications in last " + TRENDING_WINDOW_DAYS + " days");
-        reasons.add("Popular in " + job.getCompany().getIndustry().getName() + " industry");
-
-        List<String> preferredJobTypes = candidate.getPreferredJobTypesList();
-        if (preferredJobTypes != null && preferredJobTypes.contains(job.getJobType().name())) {
-            reasons.add("Matches your preferred job type: " + job.getJobType().name());
-        }
-
-        List<String> preferredLocations = candidate.getPreferredLocationsList();
-        if (!job.isRemote() && preferredLocations != null && !preferredLocations.isEmpty()) {
-            if (preferredLocations.stream().anyMatch(loc ->
-                    job.getLocation() != null && job.getLocation().toLowerCase().contains(loc.toLowerCase()))) {
-                reasons.add("Located in your preferred area");
-            }
-        }
-
-        return reasons;
-    }
-
-    private RecommendationScore calculateRecommendationScore(CandidateProfile candidate, Job job) {
+    private RecommendationScore calculateRecommendationScoreInternal(CandidateProfile candidate, Job job) {
         RecommendationScore score = new RecommendationScore();
 
-        try {
-            // Start with base score (10 points)
-            double baseScore = 10.0;
+        double skillRaw = calculateSkillRawScore(candidate, job);           // 0-100
+        double experienceRaw = calculateExperienceRawScore(candidate, job); // 0-100
+        double locationRaw = calculateLocationRawScore(candidate, job);     // 0, 25, 50, 100
+        double jobTypeRaw = calculateJobTypeRawScore(candidate, job);       // 0-100
+        double salaryRaw = calculateSalaryRawScore(candidate, job);         // 0, 7.5, 50, 100
+        double trendingRaw = calculateTrendingRawScore(job);                // 1.0 - 8.0
+        double recencyRaw = calculateRecencyRawScore(job);                  // 2.0 - 7.0
 
-            // 1. Skill Match Score
-            List<String> candidateSkills = candidate.getSkillsList();
-            List<String> jobSkills = job.getRequiredSkillsList();
+        double skillScore = skillRaw * SKILLS_WEIGHT;
+        double experienceScore = experienceRaw * EXPERIENCE_WEIGHT;
+        double locationScore = locationRaw * LOCATION_WEIGHT;
+        double jobTypeScore = jobTypeRaw * JOB_TYPE_WEIGHT;
+        double salaryScore = salaryRaw * SALARY_WEIGHT;
+        double trendingScore = trendingRaw * TRENDING_WEIGHT;
+        double recencyScore = recencyRaw * RECENCY_WEIGHT;
 
-            // If candidate has no skills but job requires skills, give partial score
-            if ((candidateSkills == null || candidateSkills.isEmpty()) &&
-                    (jobSkills != null && !jobSkills.isEmpty())) {
-                score.setSkillScore(5.0 * SKILL_WEIGHT); // Partial score
-            } else {
-                int skillMatchPoints = skillMatchService.calculateSkillMatchScore(candidateSkills, jobSkills);
-                score.setSkillScore(skillMatchPoints * SKILL_WEIGHT);
-            }
+        double totalScore = BASE_SCORE
+                + skillScore
+                + experienceScore
+                + locationScore
+                + jobTypeScore
+                + salaryScore
+                + trendingScore
+                + recencyScore;
 
-            // 2. Experience Match Score - More generous
-            Integer candidateExpYears = candidate.getTotalExperienceYears();
-            if (candidateExpYears != null) {
-                int experiencePoints = experienceMatchService.calculateExperienceMatchScore(
-                        candidateExpYears.floatValue(), job.getExperienceLevel());
-                score.setExperienceScore(experiencePoints * EXPERIENCE_WEIGHT);
-            } else {
-                // If no experience specified, give average score
-                score.setExperienceScore(15.0 * EXPERIENCE_WEIGHT);
-            }
-
-            // 3. Location Match Score
-            int locationPoints = locationMatchService.calculateLocationMatchScore(candidate, job);
-            score.setLocationScore(locationPoints * LOCATION_WEIGHT);
-
-            // 4. Job Type Match Score
-            int jobTypePoints = jobTypeMatchService.calculateJobTypeMatchScore(candidate, job);
-            score.setJobTypeScore(jobTypePoints * JOB_TYPE_WEIGHT);
-
-            // 5. Salary Match Score - Make it optional
-            double salaryScore = calculateSalaryMatchScore(candidate, job);
-            score.setSalaryScore(salaryScore * SALARY_WEIGHT);
-
-            // 6. Trending Score - Give minimum for new systems
-            double trendingScore = Math.max(calculateTrendingScore(job), 2.0);
-            score.setTrendingScore(trendingScore * TRENDING_WEIGHT);
-
-            // 7. Recency Score
-            double recencyScore = calculateRecencyScore(job);
-            score.setRecencyScore(recencyScore * RECENCY_WEIGHT);
-
-            // Calculate total score with base score
-            double totalScore = baseScore +
-                    score.getSkillScore() + score.getExperienceScore() +
-                    score.getLocationScore() + score.getJobTypeScore() +
-                    score.getSalaryScore() + score.getTrendingScore() +
-                    score.getRecencyScore();
-
-            // Ensure minimum score of 20 for all active jobs
-            score.setTotalScore(Math.max(totalScore, 20.0));
-
-        } catch (Exception e) {
-            log.error("Error calculating recommendation score for candidate {} and job {}",
-                    candidate.getId(), job.getId(), e);
-            // Give minimum score instead of 0
-            score.setTotalScore(20.0);
-        }
+        score.setBaseScore(round2(BASE_SCORE));
+        score.setSkillScore(round2(skillScore));
+        score.setExperienceScore(round2(experienceScore));
+        score.setLocationScore(round2(locationScore));
+        score.setJobTypeScore(round2(jobTypeScore));
+        score.setSalaryScore(round2(salaryScore));
+        score.setTrendingScore(round2(trendingScore));
+        score.setRecencyScore(round2(recencyScore));
+        score.setTotalScore(round2(totalScore));
 
         return score;
     }
 
-    private double calculateSalaryMatchScore(CandidateProfile candidate, Job job) {
-        BigDecimal candidateExpected = candidate.getExpectedSalary();
-        BigDecimal jobMin = job.getSalaryMin();
-        BigDecimal jobMax = job.getSalaryMax();
+    private double calculateLocationRawScore(CandidateProfile candidate, Job job) {
+        if (job.isRemote()) {
+            Boolean remotePreference = candidate.getRemotePreference();
 
-        // If salary info is missing, give average score
-        if (candidateExpected == null || jobMin == null || jobMax == null) {
-            return 7.5; // Average score instead of 5
+            if (Boolean.TRUE.equals(remotePreference)) {
+                return 100.0; // full points
+            }
+            if (remotePreference == null) {
+                return 50.0;  // moderate points
+            }
+            return 25.0;      // minimal points
         }
 
-        // Rest of the calculation...
-        return 7.5; // Default to average
+        List<String> preferredLocations = candidate.getPreferredLocationsList();
+        if (preferredLocations == null || preferredLocations.isEmpty()) {
+            return 0.0;
+        }
+
+        boolean locationMatch = preferredLocations.stream()
+                .filter(Objects::nonNull)
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .anyMatch(loc -> job.getLocation() != null &&
+                        job.getLocation().toLowerCase().contains(loc.toLowerCase()));
+
+        return locationMatch ? 100.0 : 0.0;
     }
 
-    private double calculateTrendingScore(Job job) {
-        // Calculate how "hot" this job is based on recent applications
-        LocalDateTime weekAgo = LocalDateTime.now().minusDays(7);
+    private double calculateSalaryRawScore(CandidateProfile candidate, Job job) {
+        BigDecimal expectedSalary = candidate.getExpectedSalary();
+        BigDecimal salaryMin = job.getSalaryMin();
+        BigDecimal salaryMax = job.getSalaryMax();
 
-        // Get application count in last 7 days
-        Long recentApplications = jobApplicationRepository.countByJobIdAndAppliedAtAfter(
-                job.getId(), weekAgo);
+        if (expectedSalary == null || salaryMin == null || salaryMax == null) {
+            return 7.5;
+        }
 
-        if (recentApplications == null) recentApplications = 0L;
+        // Within offered range -> full score
+        if (expectedSalary.compareTo(salaryMin) >= 0 && expectedSalary.compareTo(salaryMax) <= 0) {
+            return 100.0;
+        }
 
-        // Normalize to 0-8 scale
-        if (recentApplications >= 50) return 8.0;
-        if (recentApplications >= 30) return 6.5;
-        if (recentApplications >= 15) return 5.0;
-        if (recentApplications >= 5) return 3.5;
-        if (recentApplications >= 1) return 2.0;
+        // Up to 20% above the max -> half score
+        BigDecimal maxWithBuffer = salaryMax.multiply(BigDecimal.valueOf(1.20));
+        if (expectedSalary.compareTo(salaryMax) > 0 && expectedSalary.compareTo(maxWithBuffer) <= 0) {
+            return 50.0;
+        }
+
+        // All other discrepancies -> zero score
+        return 0.0;
+    }
+    private double calculateTrendingRawScore(Job job) {
+        LocalDateTime startDate = LocalDateTime.now().minusDays(TRENDING_WINDOW_DAYS);
+        long applicationCount = jobApplicationRepository.countByJobIdAndAppliedAtAfter(job.getId(), startDate);
+
+        if (applicationCount >= 50) return 8.0;
+        if (applicationCount >= 30) return 6.5;
+        if (applicationCount >= 15) return 5.0;
+        if (applicationCount >= 5)  return 3.5;
+        if (applicationCount >= 1)  return 2.0;
         return 1.0;
     }
 
-    private double calculateRecencyScore(Job job) {
-        // Newer jobs get higher score
-        LocalDateTime jobCreated = job.getCreatedAt();
-        if (jobCreated == null) return 3.5;
+    private double calculateRecencyRawScore(Job job) {
+        if (job.getCreatedAt() == null) {
+            return 2.0;
+        }
 
-        long daysOld = java.time.Duration.between(jobCreated, LocalDateTime.now()).toDays();
+        long daysOld = Duration.between(job.getCreatedAt(), LocalDateTime.now()).toDays();
 
-        if (daysOld <= 1) return 7.0;   // Today or yesterday
-        if (daysOld <= 3) return 6.0;   // Last 3 days
-        if (daysOld <= 7) return 5.0;   // Last week
-        if (daysOld <= 14) return 4.0;  // Last 2 weeks
-        if (daysOld <= 30) return 3.0;  // Last month
-        return 2.0;                     // Older
+        if (daysOld <= 1)  return 7.0;
+        if (daysOld <= 3)  return 6.0;
+        if (daysOld <= 7)  return 5.0;
+        if (daysOld <= 14) return 4.0;
+        if (daysOld <= 30) return 3.0;
+        return 2.0;
     }
+//    private RecommendationScore calculateRecommendationScoreInternal(CandidateProfile candidate, Job job) {
+//        RecommendationScore score = new RecommendationScore();
+//
+//        double skillRaw = calculateSkillRawScore(candidate, job);           // 0-100
+//        double experienceRaw = calculateExperienceRawScore(candidate, job); // 0-100
+//        double locationRaw = calculateLocationRawScore(candidate, job);     // 0-100
+//        double jobTypeRaw = calculateJobTypeRawScore(candidate, job);       // 0-100
+//        double salaryRaw = calculateSalaryRawScore(candidate, job);         // 0-100
+//        double trendingRaw = calculateTrendingRawScore(job);                // 0-100
+//        double recencyRaw = calculateRecencyRawScore(job);                  // 0-100
+//
+//        double skillScore = skillRaw * SKILLS_WEIGHT;
+//        double experienceScore = experienceRaw * EXPERIENCE_WEIGHT;
+//        double locationScore = locationRaw * LOCATION_WEIGHT;
+//        double jobTypeScore = jobTypeRaw * JOB_TYPE_WEIGHT;
+//        double salaryScore = salaryRaw * SALARY_WEIGHT;
+//        double trendingScore = trendingRaw * TRENDING_WEIGHT;
+//        double recencyScore = recencyRaw * RECENCY_WEIGHT;
+//
+//        double totalScore = BASE_SCORE
+//                + skillScore
+//                + experienceScore
+//                + locationScore
+//                + jobTypeScore
+//                + salaryScore
+//                + trendingScore
+//                + recencyScore;
+//
+//        score.setBaseScore(round2(BASE_SCORE));
+//        score.setSkillScore(round2(skillScore));
+//        score.setExperienceScore(round2(experienceScore));
+//        score.setLocationScore(round2(locationScore));
+//        score.setJobTypeScore(round2(jobTypeScore));
+//        score.setSalaryScore(round2(salaryScore));
+//        score.setTrendingScore(round2(trendingScore));
+//        score.setRecencyScore(round2(recencyScore));
+//        score.setTotalScore(round2(totalScore));
+//
+//        return score;
+//    }
+
+    private double calculateSkillRawScore(CandidateProfile candidate, Job job) {
+        List<String> candidateSkills = candidate.getSkillsList();
+        List<String> jobSkills = job.getRequiredSkillsList();
+
+        if (jobSkills == null || jobSkills.isEmpty()) {
+            return 50.0;
+        }
+
+        if (candidateSkills == null || candidateSkills.isEmpty()) {
+            return 5.0;
+        }
+
+        long exactMatches = 0;
+        long partialMatches = 0;
+
+        for (String jobSkill : jobSkills) {
+            String normalizedJobSkill = normalize(jobSkill);
+
+            boolean exact = candidateSkills.stream()
+                    .map(this::normalize)
+                    .anyMatch(cs -> cs.equals(normalizedJobSkill));
+
+            if (exact) {
+                exactMatches++;
+                continue;
+            }
+
+            boolean partial = candidateSkills.stream()
+                    .map(this::normalize)
+                    .anyMatch(cs -> cs.contains(normalizedJobSkill) || normalizedJobSkill.contains(cs));
+
+            if (partial) {
+                partialMatches++;
+            }
+        }
+
+        double raw = ((exactMatches + (partialMatches * 0.5)) / jobSkills.size()) * 100.0;
+        return clamp(raw, 0.0, 100.0);
+    }
+
+    private double calculateExperienceRawScore(CandidateProfile candidate, Job job) {
+        Integer candidateExp = candidate.getTotalExperienceYears();
+        if (candidateExp == null) {
+            return 15.0;
+        }
+
+        switch (job.getExperienceLevel()) {
+            case INTERN:
+                if (candidateExp <= 0.5) return 100.0;
+                if (candidateExp <= 1) return 66.67;
+                if (candidateExp <= 2) return 33.33;
+                return 16.67;
+
+            case JUNIOR_LEVEL:
+                if (candidateExp <= 2) return 100.0;
+                if (candidateExp <= 3) return 66.67;
+                if (candidateExp <= 4) return 33.33;
+                return 16.67;
+
+            case MID_LEVEL:
+                if (candidateExp >= 2 && candidateExp <= 5) return 100.0;
+                if (candidateExp >= 1 && candidateExp < 2) return 66.67;
+                if (candidateExp > 5 && candidateExp <= 7) return 50.0;
+                if (candidateExp < 1) return 16.67;
+                return 33.33;
+
+            case SENIOR_LEVEL:
+                if (candidateExp >= 5 && candidateExp <= 10) return 100.0;
+                if (candidateExp >= 3 && candidateExp < 5) return 66.67;
+                if (candidateExp > 10) return 83.33;
+                if (candidateExp >= 1 && candidateExp < 3) return 33.33;
+                return 16.67;
+
+            case EXECUTIVE:
+                if (candidateExp >= 10) return 100.0;
+                if (candidateExp >= 8) return 83.33;
+                if (candidateExp >= 5) return 66.67;
+                if (candidateExp >= 3) return 50.0;
+                return 33.33;
+
+            default:
+                return 15.0;
+        }
+    }
+
+//    private double calculateLocationRawScore(CandidateProfile candidate, Job job) {
+//        if (job.isRemote()) {
+//            if (candidate.getRemotePreference() == null) return 100.0;
+//            return candidate.getRemotePreference() ? 100.0 : 50.0;
+//        }
+//
+//        List<String> preferredLocations = candidate.getPreferredLocationsList();
+//        if (preferredLocations == null || preferredLocations.isEmpty()) {
+//            return 0.0;
+//        }
+//
+//        boolean locationMatch = preferredLocations.stream()
+//                .filter(Objects::nonNull)
+//                .map(String::trim)
+//                .filter(s -> !s.isEmpty())
+//                .anyMatch(loc -> job.getLocation() != null &&
+//                        job.getLocation().toLowerCase().contains(loc.toLowerCase()));
+//
+//        return locationMatch ? 100.0 : 0.0;
+//    }
+
+    private double calculateJobTypeRawScore(CandidateProfile candidate, Job job) {
+        List<String> preferredJobTypes = candidate.getPreferredJobTypesList();
+        if (preferredJobTypes == null || preferredJobTypes.isEmpty()) {
+            return 50.0;
+        }
+
+        boolean jobTypeMatch = preferredJobTypes.stream()
+                .filter(Objects::nonNull)
+                .anyMatch(type -> type.equalsIgnoreCase(job.getJobType().name()));
+
+        return jobTypeMatch ? 100.0 : 0.0;
+    }
+
+//    private double calculateSalaryRawScore(CandidateProfile candidate, Job job) {
+//        BigDecimal expectedSalary = candidate.getExpectedSalary();
+//        BigDecimal salaryMin = job.getSalaryMin();
+//        BigDecimal salaryMax = job.getSalaryMax();
+//
+//        if (expectedSalary == null || salaryMin == null || salaryMax == null) {
+//            return 7.5;
+//        }
+//
+//        if (expectedSalary.compareTo(salaryMax) <= 0 && expectedSalary.compareTo(salaryMin) >= 0) {
+//            return 100.0;
+//        }
+//
+//        BigDecimal maxWithBuffer = salaryMax.multiply(BigDecimal.valueOf(1.20));
+//        if (expectedSalary.compareTo(salaryMax) > 0 && expectedSalary.compareTo(maxWithBuffer) <= 0) {
+//            return 50.0;
+//        }
+//
+//        if (expectedSalary.compareTo(salaryMin) < 0) {
+//            return 100.0;
+//        }
+//
+//        return 0.0;
+//    }
+
+//    private double calculateTrendingRawScore(Job job) {
+//        LocalDateTime startDate = LocalDateTime.now().minusDays(TRENDING_WINDOW_DAYS);
+//        long applicationCount = jobApplicationRepository.countByJobIdAndAppliedAtAfter(job.getId(), startDate);
+//
+//        if (applicationCount >= 50) return 100.0;
+//        if (applicationCount >= 30) return 75.0;
+//        if (applicationCount >= 15) return 50.0;
+//        if (applicationCount >= 5) return 25.0;
+//        return 12.5;
+//    }
+//
+//    private double calculateRecencyRawScore(Job job) {
+//        if (job.getCreatedAt() == null) {
+//            return 20.0;
+//        }
+//
+//        long daysOld = Duration.between(job.getCreatedAt(), LocalDateTime.now()).toDays();
+//
+//        if (daysOld <= 1) return 70.0;
+//        if (daysOld <= 3) return 55.0;
+//        if (daysOld <= 7) return 40.0;
+//        if (daysOld <= 14) return 30.0;
+//        if (daysOld <= 30) return 20.0;
+//        return 10.0;
+//    }
 
     private JobRecommendationResponse createRecommendationResponse(
             Job job, CandidateProfile candidate, RecommendationScore score) {
-        log.debug("Calculating recommendation for job {} - Candidate {}: Total Score = {}",
-                job.getId(), candidate.getId(), score.getTotalScore());
-
-        if (score.getTotalScore() < 50) {
-            log.debug("Score breakdown for job {}: Skills={}, Experience={}, Location={}, JobType={}, Salary={}, Trending={}, Recency={}",
-                    job.getId(), score.getSkillScore(), score.getExperienceScore(),
-                    score.getLocationScore(), score.getJobTypeScore(),
-                    score.getSalaryScore(), score.getTrendingScore(), score.getRecencyScore());
-        }
 
         JobRecommendationResponse response = new JobRecommendationResponse();
 
-        // Basic job info
         response.setId(job.getId());
         response.setTitle(job.getTitle());
         response.setCompanyId(job.getCompany().getId());
@@ -378,17 +500,15 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
         response.setApplicationDeadline(job.getApplicationDeadline());
         response.setIsApplicationOpen(job.isApplicationOpen());
 
-        // Salary info
         response.setSalaryMin(job.getSalaryMin());
         response.setSalaryMax(job.getSalaryMax());
         response.setSalaryCurrency(job.getSalaryCurrency());
 
-        // Scores
         response.setRecommendationScore(score.getTotalScore());
-        response.setMatchScore((int) score.getTotalScore()); // For backward compatibility
+        response.setMatchScore((int) Math.round(score.getTotalScore()));
 
-        // Score breakdown
         Map<String, Double> scoreBreakdown = new LinkedHashMap<>();
+        scoreBreakdown.put("Base Score", score.getBaseScore());
         scoreBreakdown.put("Skills", score.getSkillScore());
         scoreBreakdown.put("Experience", score.getExperienceScore());
         scoreBreakdown.put("Location", score.getLocationScore());
@@ -398,7 +518,6 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
         scoreBreakdown.put("Recency", score.getRecencyScore());
         response.setScoreBreakdown(scoreBreakdown);
 
-        // Recommendation reasons
         response.setRecommendationReasons(generateRecommendationReasons(candidate, job));
 
         return response;
@@ -407,26 +526,28 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
     private List<String> generateRecommendationReasons(CandidateProfile candidate, Job job) {
         List<String> reasons = new ArrayList<>();
 
-        // Skill-based reasons
         List<String> matchingSkills = skillMatchService.findMatchingSkills(
                 candidate.getSkillsList(), job.getRequiredSkillsList());
+
         if (!matchingSkills.isEmpty()) {
             if (matchingSkills.size() >= 5) {
                 reasons.add("Excellent skill match: " + matchingSkills.size() + " skills match");
             } else if (matchingSkills.size() >= 3) {
                 reasons.add("Good skill match: " + matchingSkills.size() + " key skills match");
             } else {
-                reasons.add("Matches your skills in: " + String.join(", ", matchingSkills.subList(0, Math.min(3, matchingSkills.size()))));
+                reasons.add("Matches your skills in: " + String.join(", ",
+                        matchingSkills.subList(0, Math.min(3, matchingSkills.size()))));
             }
+        } else if (!job.getRequiredSkillsList().isEmpty()) {
+            reasons.add("Consider adding these skills: " + String.join(", ",
+                    job.getRequiredSkillsList().stream().limit(3).collect(Collectors.toList())));
         }
 
-        // Experience reason
         if (candidate.getTotalExperienceYears() != null) {
             String expLevel = job.getExperienceLevel().name().toLowerCase().replace("_", " ");
-            reasons.add("Matches your " + candidate.getTotalExperienceYears() + " years of experience (" + expLevel + " level)");
+            reasons.add("Your " + candidate.getTotalExperienceYears() + " years of experience (" + expLevel + " level)");
         }
 
-        // Location reason
         List<String> preferredLocations = candidate.getPreferredLocationsList();
         if (job.isRemote()) {
             if (candidate.getRemotePreference() != null && candidate.getRemotePreference()) {
@@ -437,31 +558,40 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
         } else if (preferredLocations != null && !preferredLocations.isEmpty()) {
             if (preferredLocations.stream().anyMatch(loc ->
                     job.getLocation().toLowerCase().contains(loc.toLowerCase()))) {
-                reasons.add("Located in your preferred area");
+                reasons.add("Located in your preferred area: " + job.getLocation());
             }
         }
 
-        // Job type reason
         List<String> preferredJobTypes = candidate.getPreferredJobTypesList();
         if (preferredJobTypes != null && preferredJobTypes.contains(job.getJobType().name())) {
             reasons.add("Matches your preferred job type: " + job.getJobType().name());
         }
 
-        // Salary reason
+//        if (candidate.getExpectedSalary() != null &&
+//                job.getSalaryMin() != null && job.getSalaryMax() != null) {
+//            if (candidate.getExpectedSalary().compareTo(job.getSalaryMax()) <= 0) {
+//                reasons.add("Salary range matches your expectations");
+//            } else if (candidate.getExpectedSalary().compareTo(job.getSalaryMin()) <= 0) {
+//                reasons.add("Salary is within your expected range");
+//            }
+//        }
         if (candidate.getExpectedSalary() != null &&
                 job.getSalaryMin() != null && job.getSalaryMax() != null) {
-            if (candidate.getExpectedSalary().compareTo(job.getSalaryMax()) <= 0) {
+
+            BigDecimal expectedSalary = candidate.getExpectedSalary();
+            BigDecimal salaryMin = job.getSalaryMin();
+            BigDecimal salaryMax = job.getSalaryMax();
+            BigDecimal maxWithBuffer = salaryMax.multiply(BigDecimal.valueOf(1.20));
+
+            if (expectedSalary.compareTo(salaryMin) >= 0 && expectedSalary.compareTo(salaryMax) <= 0) {
                 reasons.add("Salary range matches your expectations");
+            } else if (expectedSalary.compareTo(salaryMin) < 0) {
+                reasons.add("This job's salary range is above your expected salary");
+            } else if (expectedSalary.compareTo(maxWithBuffer) <= 0) {
+                reasons.add("Salary is slightly below your expected range");
             }
         }
 
-        // Trending reason
-        double trendingScore = calculateTrendingScore(job);
-        if (trendingScore >= 6.0) {
-            reasons.add("Popular job with high recent interest");
-        }
-
-        // If no specific reasons, add generic ones
         if (reasons.isEmpty()) {
             reasons.add("Based on your profile and skills");
             reasons.add("Opportunity in " + job.getCompany().getIndustry().getName() + " industry");
@@ -494,9 +624,21 @@ public class JobRecommendationServiceImpl implements JobRecommendationService {
         CandidateProfile candidate = candidateProfileRepository.findByUserId(candidateId)
                 .orElseThrow(() -> new NotFoundException("Candidate profile not found"));
 
-        // Minimum profile completion for recommendations
-        return candidate.getCompletionPercentage() >= 60 &&
-                candidate.getUser().isActive() &&
-                candidate.getUser().isEmailVerified();
+        return candidate.getCompletionPercentage() >= 60
+                && candidate.getUser().isActive()
+                && candidate.getUser().isEmailVerified();
+    }
+
+    private String normalize(String value) {
+        if (value == null) return "";
+        return value.toLowerCase().replaceAll("[^a-z0-9]", "");
+    }
+
+    private double clamp(double value, double min, double max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private double round2(double value) {
+        return Math.round(value * 100.0) / 100.0;
     }
 }
